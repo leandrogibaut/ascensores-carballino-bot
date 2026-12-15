@@ -3,7 +3,7 @@
 import os
 import yaml
 import logging
-from openai import AsyncOpenAI
+from openai import APIStatusError, AsyncOpenAI
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -11,10 +11,18 @@ logger = logging.getLogger("agentkit")
 
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama").lower()
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "kimi-k2.6")
-# gemini-2.5-flash se apaga el 01/12/2026. hydrogen con reasoning_effort "low": sin el ajuste,
-# en 5 de 40 conversaciones reales pensaba tanto que la respuesta salía vacía (25/11/2026).
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 GEMINI_REASONING_EFFORT = os.getenv("GEMINI_REASONING_EFFORT", "low")
+
+# Solo se habilita con la clave dedicada a Olivia. No usar claves de otros servicios.
+_respaldo: AsyncOpenAI | None = None
+if os.getenv("OLIVIA_OPENAI_API_KEY"):
+    _respaldo = AsyncOpenAI(
+        api_key=os.environ["OLIVIA_OPENAI_API_KEY"],
+        base_url="https://api.openai.com/v1",
+        max_retries=0,
+        timeout=20.0,
+    )
 
 _ollama_client = AsyncOpenAI(
     base_url="https://ollama.com/v1",
@@ -67,11 +75,34 @@ async def _llamar_llm(client: AsyncOpenAI, model: str, system_prompt: str, mensa
     return response.choices[0].message.content
 
 
+async def _sin_saldo_gemini(system_prompt: str, mensajes: list) -> str:
+    if _respaldo is None:
+        logger.error("Gemini sin saldo y respaldo deshabilitado")
+        return obtener_mensaje_error()
+    try:
+        resultado = await _respaldo.chat.completions.create(
+            model="gpt-6-luna",
+            messages=[{"role": "system", "content": system_prompt}] + mensajes,
+            reasoning_effort="none",
+            max_completion_tokens=2048,
+            store=False,
+        )
+        opcion = resultado.choices[0]
+        texto = opcion.message.content
+        if getattr(opcion, "finish_reason", "stop") == "stop" and texto and texto.strip():
+            logger.info("LLM usado: openai / gpt-6-luna (Gemini sin saldo)")
+            return texto
+        logger.warning("Respuesta de respaldo vacía o incompleta")
+    except Exception as exc:
+        logger.error("Falló respaldo OpenAI: %s, estado %s", type(exc).__name__, getattr(exc, "status_code", None))
+    return obtener_mensaje_error()
+
+
 async def generar_respuesta(mensaje: str, historial: list[dict], contexto_cliente: str = "") -> str:
     """
     Genera una respuesta usando el LLM configurado (Gemini o Ollama).
-    Si LLM_PROVIDER=gemini y Gemini falla o responde vacío, reintenta una vez; si vuelve a
-    fallar, devuelve el mensaje de error. Ya no cae a Ollama (dado de baja en nov/2026).
+    Solo el HTTP 402 de Gemini activa el respaldo. Para otros errores o texto vacío,
+    reintenta una vez con Gemini y después usa el aviso de error habitual.
     """
     if not mensaje or len(mensaje.strip()) < 2:
         return obtener_mensaje_fallback()
@@ -95,7 +126,10 @@ async def generar_respuesta(mensaje: str, historial: list[dict], contexto_client
                         return respuesta
                     logger.warning(f"Gemini respondió vacío (intento {intento})")
                 except Exception as e:
-                    logger.warning(f"Gemini falló (intento {intento}): {e}")
+                    if isinstance(e, APIStatusError) and e.status_code == 402:
+                        logger.warning("Gemini sin saldo (HTTP 402)")
+                        return await _sin_saldo_gemini(system_prompt, mensajes)
+                    logger.warning("Gemini falló (intento %s): %s, estado %s", intento, type(e).__name__, getattr(e, "status_code", None))
             logger.error("Gemini falló dos veces, se manda el mensaje de error")
             return obtener_mensaje_error()
 
