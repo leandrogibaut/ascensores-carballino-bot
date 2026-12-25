@@ -22,6 +22,8 @@ def test_descripcion_de_solicitud_admite_mas_de_50_caracteres():
 
 @pytest.fixture
 def flujo_aislado(monkeypatch):
+    # Estas pruebas verifican las respuestas habituales fuera de Navidad.
+    monkeypatch.setattr(main, "es_navidad", lambda ahora: False)
     enviados_grupo = []
     enviados_cliente = []
     solicitudes = []

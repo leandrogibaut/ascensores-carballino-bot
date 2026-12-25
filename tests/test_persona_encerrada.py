@@ -114,6 +114,8 @@ def test_texto_con_direccion_no_pide_direccion():
 
 @pytest.fixture
 def flujo(monkeypatch):
+    # Estas pruebas verifican las respuestas habituales fuera de Navidad.
+    monkeypatch.setattr(main, "es_navidad", lambda ahora: False)
     r = {"grupo": [], "cliente": [], "solicitudes": [], "historial": [], "grupo_ok": True,
          "recordatorios": []}
 

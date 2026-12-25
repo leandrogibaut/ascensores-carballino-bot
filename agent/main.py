@@ -56,6 +56,7 @@ from agent.reclamos import (
     menciona_rescate,
 )
 from agent.tools import notificar_grupo_solicitud
+from agent.guardia import aviso_navidad, aviso_previo, incidente, es_navidad
 from agent.horarios import estado_atencion_olivia, olivia_debe_atender
 
 load_dotenv()
@@ -209,7 +210,8 @@ def formatear_resumen_solicitud(datos_raw: str) -> tuple[str, dict]:
     else:
         # Formato nuevo: texto libre — limpiar y extraer partes por punto
         resumen = " ".join(datos_raw.split())
-        partes = [p.strip() for p in resumen.split(".") if p.strip()]
+        sin_abreviaturas = re.sub(r"\b(Av|Dr|Gral|Pte|Ing|Asc|Nro)\.\s+", r"\1 ", resumen, flags=re.I)
+        partes = [p.strip() for p in sin_abreviaturas.split(".") if p.strip()]
         extraido = {}
         if len(partes) >= 1:
             extraido["direccion"] = partes[0]
@@ -627,6 +629,13 @@ async def procesar_mensaje_cliente(telefono: str, texto: str, es_audio: bool = F
             + texto
         )
 
+    if es_navidad(hora_actual):
+        contexto_cliente += (
+            "\nGuardia especial de Navidad. Del 24 a las 20 al 25 a las 15 solo se atienden "
+            "personas encerradas. Después, reclamos sin hora de visita confirmada. "
+            "No prometas visitas ni repitas el aviso. Registrá los reclamos normalmente."
+        )
+
     respuesta = await generar_respuesta(
         mensaje_modelo,
         historial,
@@ -699,6 +708,8 @@ async def procesar_mensaje_cliente(telefono: str, texto: str, es_audio: bool = F
                 f"disponibilidad_pendiente={derivacion_respaldo['disponibilidad_pendiente']}"
             )
 
+    extraido = {}
+    repetido = False
     _registrado_ok = False
     _solicitud_id_actual = None
     if tag_match or derivacion_respaldo:
@@ -713,18 +724,34 @@ async def procesar_mensaje_cliente(telefono: str, texto: str, es_audio: bool = F
             not direccion_nueva or not direccion_existente or direccion_nueva == direccion_existente
         )
 
+        if es_ampliacion and (
+            getattr(solicitud_existente, "estado", "") == "resuelto"
+            or tipo_emergencia or not solicitud_existente.mensaje_grupo_id
+        ):
+            es_ampliacion = False
         if es_ampliacion:
             texto_ampliacion = (
                 tag_match.group(1).strip()
                 if tag_match
                 else str(derivacion_respaldo["datos_raw"])
             )
+            _, extraido = formatear_resumen_solicitud(texto_ampliacion)
+            anterior = getattr(solicitud_existente, "tipo", "") or ""
+            firma = incidente(extraido.get("tipo", ""))
+            repetido = bool(
+                not tipo_emergencia and solicitud_existente.mensaje_grupo_id
+                and firma and firma == incidente(anterior)
+                and extraido.get("quien_abre", "") == getattr(solicitud_existente, "quien_abre", "")
+                and incidente(texto) == firma
+            )
             await agregar_ampliacion_solicitud(solicitud_existente.id, texto_ampliacion)
             logger.info(f"AMPLIACION ANEXADA | solicitud #{solicitud_existente.id} | {telefono}")
             _solicitud_id_actual = solicitud_existente.id
             limpiar_estado_conversacion(telefono)
             cancelar_recordatorio_direccion(telefono)
-            if solicitud_existente.mensaje_grupo_id:
+            if repetido:
+                _registrado_ok = True
+            elif solicitud_existente.mensaje_grupo_id:
                 # Sin "#N" acá: notificar_grupo_solicitud() ya antepone "#{solicitud_id} — "
                 # a partir del solicitud_id que le pasamos. Repetirlo acá duplicaba el ID
                 # en el mensaje final ("#77 — Actualización #77: ...").
@@ -764,27 +791,38 @@ async def procesar_mensaje_cliente(telefono: str, texto: str, es_audio: bool = F
                 elif direccion_confirmada not in resumen_texto:
                     resumen_texto = f"{direccion_confirmada}. {resumen_texto}".strip()
                 extraido["direccion"] = direccion_confirmada
-            solicitud_id = await guardar_solicitud({
-                "telefono_cliente": telefono,
-                "tipo": extraido.get("tipo", ""),
-                "nombre": extraido.get("nombre", ""),
-                "consorcio": extraido.get("consorcio", ""),
-                "direccion": extraido.get("direccion", ""),
-                "quien_abre": extraido.get("quien_abre", ""),
-                "piso_depto": extraido.get("piso_depto", ""),
-            })
-            if solicitud_id:
-                _solicitud_id_actual = solicitud_id
-                resultado_grupo = await notificar_grupo_solicitud(telefono, resumen_texto, proveedor, solicitud_id)
-                if resultado_grupo:
-                    logger.info(f"RECLAMO DERIVADO A GRUPO | solicitud #{solicitud_id} | {telefono}")
-                    _registrado_ok = True
+            async with aviso_previo(
+                extraido.get("direccion", ""), extraido.get("tipo", ""),
+                urgente=bool(tipo_emergencia) or es_emergencia_critica(texto),
+            ) as previo:
+                if previo:
+                    _registrado_ok = repetido = True
+                    _solicitud_id_actual = previo.id
                     limpiar_estado_conversacion(telefono)
                     cancelar_recordatorio_direccion(telefono)
+                    logger.info(f"AVISO YA ENVIADO | solicitud #{previo.id}")
                 else:
-                    logger.error(f"ERROR ENVÍO GRUPO | solicitud #{solicitud_id} | {telefono}")
-            else:
-                logger.error(f"ERROR AL REGISTRAR RECLAMO | {telefono}")
+                    solicitud_id = await guardar_solicitud({
+                        "telefono_cliente": telefono,
+                        "tipo": extraido.get("tipo", ""),
+                        "nombre": extraido.get("nombre", ""),
+                        "consorcio": extraido.get("consorcio", ""),
+                        "direccion": extraido.get("direccion", ""),
+                        "quien_abre": extraido.get("quien_abre", ""),
+                        "piso_depto": extraido.get("piso_depto", ""),
+                    })
+                    if solicitud_id:
+                        _solicitud_id_actual = solicitud_id
+                        resultado_grupo = await notificar_grupo_solicitud(telefono, resumen_texto, proveedor, solicitud_id)
+                        if resultado_grupo:
+                            logger.info(f"RECLAMO DERIVADO A GRUPO | solicitud #{solicitud_id} | {telefono}")
+                            _registrado_ok = True
+                            limpiar_estado_conversacion(telefono)
+                            cancelar_recordatorio_direccion(telefono)
+                        else:
+                            logger.error(f"ERROR ENVÍO GRUPO | solicitud #{solicitud_id} | {telefono}")
+                    else:
+                        logger.error(f"ERROR AL REGISTRAR RECLAMO | {telefono}")
         if tag_match:
             respuesta = re.sub(r'\[SOLICITUD_COMPLETA:.+?\]', '', respuesta, flags=re.DOTALL).strip()
         if _registrado_ok and not es_emergencia_critica(texto_contexto):
@@ -812,6 +850,17 @@ async def procesar_mensaje_cliente(telefono: str, texto: str, es_audio: bool = F
         else:
             marcar_estado_conversacion(telefono, "pendiente_admin")
             logger.info(f"Consulta administrativa de {telefono} derivada a equipo humano")
+
+    if repetido:
+        respuesta = "Ya tenemos registrado este reclamo y el equipo técnico ya está avisado. Gracias."
+    if es_navidad(hora_actual) and not tipo_emergencia and not flujo_persona_encerrada:
+        seguimiento = es_seguimiento_reclamo(texto) and not _solicitud_id_actual
+        aviso = aviso_navidad(
+            hora_actual, historial, None if seguimiento else direccion_confirmada,
+            extraido.get("quien_abre") or quien_abre_contacto,
+        )
+        if aviso:
+            respuesta = aviso + ("\n\n" + respuesta if _solicitud_id_actual or seguimiento else "")
 
     if not respuesta or not respuesta.strip():
         logger.error(f"Respuesta vacía generada para {telefono}. No se envía mensaje.")
