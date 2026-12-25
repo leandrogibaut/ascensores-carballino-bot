@@ -49,7 +49,11 @@ def normalizar(valor):
 
 
 def domicilio(valor):
-    return re.sub(r"^(?:av|avenida|calle) ", "", normalizar(valor.split(" — ")[-1]))
+    calle = normalizar(valor.split(" — ")[-1])
+    calle = re.sub(r"^(?:av|avenida|calle) ", "", calle)
+    calle = re.sub(r"\b(?:n|nro|numero|no) (?=\d)", "", calle)
+    calle = re.split(r"(?<=\d) (?:torre|piso|cabina|ascensor|depto|cuerpo|sector|caba|capital federal)\b", calle)[0]
+    return calle.replace(" ", "")
 
 
 def incidente(tipo):
@@ -86,11 +90,10 @@ _cupo = asyncio.Semaphore(4)
 
 
 @asynccontextmanager
-async def aviso_previo(direccion, tipo, urgente=False):
+async def aviso_previo(direccion):
     """Mantener el candado hasta guardar el ID de WhatsApp. Un envío fallido no cuenta."""
     clave = domicilio(direccion)
-    firma = None if urgente else incidente(tipo)
-    if not firma or not re.search(r"\d", clave):
+    if not clave:
         yield None
         return
     async with _candados.setdefault(clave, asyncio.Lock()), _cupo:
@@ -99,9 +102,7 @@ async def aviso_previo(direccion, tipo, urgente=False):
                 await sesion.execute(text("SELECT pg_advisory_xact_lock(hashtext(:clave))"), {"clave": clave})
             filas = await sesion.scalars(select(Solicitud).where(
                 Solicitud.timestamp >= datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=24),
-                Solicitud.estado.in_(["pendiente", "pendiente_con_nota"]),
                 Solicitud.mensaje_grupo_id != "",
             ).order_by(Solicitud.id.desc()))
-            previo = next((s for s in filas if domicilio(s.direccion) == clave
-                           and incidente(s.tipo) == firma), None)
+            previo = next((s for s in filas if domicilio(s.direccion) == clave), None)
             yield previo

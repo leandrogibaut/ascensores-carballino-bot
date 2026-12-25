@@ -56,7 +56,7 @@ from agent.reclamos import (
     menciona_rescate,
 )
 from agent.tools import notificar_grupo_solicitud
-from agent.guardia import aviso_navidad, aviso_previo, incidente, es_navidad
+from agent.guardia import aviso_navidad, aviso_previo, es_navidad, domicilio, normalizar
 from agent.horarios import estado_atencion_olivia, olivia_debe_atender
 
 load_dotenv()
@@ -595,12 +595,27 @@ async def procesar_mensaje_cliente(telefono: str, texto: str, es_audio: bool = F
         or _historial_espera_direccion(historial)
     )
 
-    # Seguimiento ("¿van a venir?", "¿hay novedades?"): la ventana de 24hs es
-    # deliberadamente más amplia que la de ampliación (10 min, más abajo) y no la
-    # reemplaza — solo agrega contexto de solo lectura para el LLM, no toca
-    # tag_match/derivacion_respaldo ni la lógica de creación/anexado de solicitudes.
+    # El historial sirve para completar datos pendientes, no para volver a
+    # despachar una avería que ya llegó a los técnicos.
+    solicitud_pendiente = await obtener_solicitud_pendiente_reciente_por_telefono(telefono)
+    avisada = bool(
+        solicitud_pendiente and solicitud_pendiente.mensaje_grupo_id
+        and (not direccion_confirmada or domicilio(solicitud_pendiente.direccion) == domicilio(direccion_confirmada))
+    )
+    ya_confirmado = any(
+        m.get("role") == "assistant" and (
+            "el reclamo quedó registrado" in m.get("content", "").lower()
+            or "el equipo técnico ya está avisado" in m.get("content", "").lower()
+        ) for m in historial
+    )
+    if (avisada or ya_confirmado) and not esperaba_direccion:
+        texto_contexto = texto
+    solo_consulta = (
+        (avisada or ya_confirmado) and not esperaba_direccion
+        and es_seguimiento_reclamo(texto)
+        and not _ya_se_pregunto_por_persona_encerrada(historial, solo_ultimo=True)
+    )
     if es_seguimiento_reclamo(texto) and not es_reclamo_tecnico_claro(texto_contexto):
-        solicitud_pendiente = await obtener_solicitud_pendiente_reciente_por_telefono(telefono)
         if solicitud_pendiente:
             fecha_hora = (
                 solicitud_pendiente.timestamp.replace(tzinfo=ZoneInfo("UTC"))
@@ -641,6 +656,17 @@ async def procesar_mensaje_cliente(telefono: str, texto: str, es_audio: bool = F
         historial,
         contexto_cliente=contexto_cliente,
     )
+
+    if solo_consulta:
+        # También descartar cualquier tag generado por error por el modelo.
+        respuesta = (
+            "El equipo técnico ya recibió el reclamo. "
+            "Por ahora no tenemos una hora de llegada confirmada."
+        )
+    elif avisada and not esperaba_direccion and normalizar(texto) in {
+        "ok", "bueno", "gracias", "muchas gracias", "dale", "perfecto", "esta bien",
+    }:
+        respuesta = "Gracias a vos."
 
     tag_match = re.search(r'\[SOLICITUD_COMPLETA:(.+?)\]', respuesta, re.DOTALL)
     reclamo_en_curso = (
@@ -684,7 +710,7 @@ async def procesar_mensaje_cliente(telefono: str, texto: str, es_audio: bool = F
         logger.warning(f"RECLAMO RETENIDO SIN DIRECCION | {tel_norm}")
 
     derivacion_respaldo = None
-    if not tag_match and not (reclamo_en_curso and not direccion_confirmada):
+    if not solo_consulta and not tag_match and not (reclamo_en_curso and not direccion_confirmada):
         texto_respaldo = texto_contexto
         direccion_mensaje = ""
         cliente_en_mensaje = buscar_cliente_por_texto(texto_contexto)
@@ -718,57 +744,18 @@ async def procesar_mensaje_cliente(telefono: str, texto: str, es_audio: bool = F
         # de la de la solicitud existente, es un reclamo distinto (ej. contacto
         # multi-dirección) y debe registrarse aparte, no fusionarse.
         solicitud_existente = await obtener_solicitud_activa_por_telefono(telefono)
-        direccion_existente = (getattr(solicitud_existente, "direccion", "") or "").strip().lower()
-        direccion_nueva = (direccion_confirmada or "").strip().lower()
-        es_ampliacion = bool(solicitud_existente) and (
-            not direccion_nueva or not direccion_existente or direccion_nueva == direccion_existente
-        )
-
-        if es_ampliacion and (
-            getattr(solicitud_existente, "estado", "") == "resuelto"
-            or tipo_emergencia or not solicitud_existente.mensaje_grupo_id
-        ):
-            es_ampliacion = False
-        if es_ampliacion:
-            texto_ampliacion = (
-                tag_match.group(1).strip()
-                if tag_match
-                else str(derivacion_respaldo["datos_raw"])
-            )
+        direccion_existente = getattr(solicitud_existente, "direccion", "") or ""
+        direccion_nueva = direccion_confirmada or ""
+        if (solicitud_existente and solicitud_existente.mensaje_grupo_id
+                and domicilio(direccion_nueva) == domicilio(direccion_existente)):
+            texto_ampliacion = tag_match.group(1).strip() if tag_match else str(derivacion_respaldo["datos_raw"])
             _, extraido = formatear_resumen_solicitud(texto_ampliacion)
-            anterior = getattr(solicitud_existente, "tipo", "") or ""
-            firma = incidente(extraido.get("tipo", ""))
-            repetido = bool(
-                not tipo_emergencia and solicitud_existente.mensaje_grupo_id
-                and firma and firma == incidente(anterior)
-                and extraido.get("quien_abre", "") == getattr(solicitud_existente, "quien_abre", "")
-                and incidente(texto) == firma
-            )
             await agregar_ampliacion_solicitud(solicitud_existente.id, texto_ampliacion)
-            logger.info(f"AMPLIACION ANEXADA | solicitud #{solicitud_existente.id} | {telefono}")
+            repetido = True
             _solicitud_id_actual = solicitud_existente.id
             limpiar_estado_conversacion(telefono)
             cancelar_recordatorio_direccion(telefono)
-            if repetido:
-                _registrado_ok = True
-            elif solicitud_existente.mensaje_grupo_id:
-                # Sin "#N" acá: notificar_grupo_solicitud() ya antepone "#{solicitud_id} — "
-                # a partir del solicitud_id que le pasamos. Repetirlo acá duplicaba el ID
-                # en el mensaje final ("#77 — Actualización #77: ...").
-                mensaje_actualizacion = f"Actualización: {texto_ampliacion}"
-                resultado_actualizacion = await notificar_grupo_solicitud(
-                    telefono, mensaje_actualizacion, proveedor, solicitud_existente.id
-                )
-                if resultado_actualizacion:
-                    logger.info(f"AMPLIACION NOTIFICADA A GRUPO | solicitud #{solicitud_existente.id} | {telefono}")
-                    _registrado_ok = True
-                else:
-                    logger.error(f"ERROR ENVÍO GRUPO | ampliación solicitud #{solicitud_existente.id} | {telefono}")
-            else:
-                logger.warning(
-                    f"AMPLIACION SIN NOTIFICAR: solicitud #{solicitud_existente.id} "
-                    "original no había llegado al grupo"
-                )
+            logger.info(f"AMPLIACION PRIVADA | solicitud #{solicitud_existente.id}")
         else:
             if solicitud_existente:
                 logger.info(
@@ -791,12 +778,10 @@ async def procesar_mensaje_cliente(telefono: str, texto: str, es_audio: bool = F
                 elif direccion_confirmada not in resumen_texto:
                     resumen_texto = f"{direccion_confirmada}. {resumen_texto}".strip()
                 extraido["direccion"] = direccion_confirmada
-            async with aviso_previo(
-                extraido.get("direccion", ""), extraido.get("tipo", ""),
-                urgente=bool(tipo_emergencia) or es_emergencia_critica(texto),
-            ) as previo:
+            async with aviso_previo(extraido.get("direccion", "")) as previo:
                 if previo:
-                    _registrado_ok = repetido = True
+                    repetido = True
+                    await agregar_ampliacion_solicitud(previo.id, texto)
                     _solicitud_id_actual = previo.id
                     limpiar_estado_conversacion(telefono)
                     cancelar_recordatorio_direccion(telefono)
@@ -851,8 +836,10 @@ async def procesar_mensaje_cliente(telefono: str, texto: str, es_audio: bool = F
             marcar_estado_conversacion(telefono, "pendiente_admin")
             logger.info(f"Consulta administrativa de {telefono} derivada a equipo humano")
 
-    if repetido:
-        respuesta = "Ya tenemos registrado este reclamo y el equipo técnico ya está avisado. Gracias."
+    if repetido and not flujo_persona_encerrada:
+        respuesta = "Ya tenemos un aviso para esta dirección. Guardamos tu mensaje. Por ahora no tenemos una hora de visita confirmada."
+        if tipo_emergencia:
+            respuesta = "No se envió otro aviso al equipo técnico. " + AVISO_EMERGENCIA.strip()
     if es_navidad(hora_actual) and not tipo_emergencia and not flujo_persona_encerrada:
         seguimiento = es_seguimiento_reclamo(texto) and not _solicitud_id_actual
         aviso = aviso_navidad(

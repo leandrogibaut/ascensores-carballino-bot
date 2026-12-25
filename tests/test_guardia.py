@@ -41,7 +41,7 @@ def test_cinco_vecinos_concurrentes():
         async def vecino(n, exito=True):
             direccion = "Av. " + calle if n % 2 else calle.upper()
             tipo = "Ascensor parado" if n % 2 else "No funciona el ascensor"
-            async with aviso_previo(direccion, tipo) as previo:
+            async with aviso_previo(direccion) as previo:
                 if previo:
                     return previo.id
                 sid = await memory.guardar_solicitud(dict(
@@ -56,8 +56,8 @@ def test_cinco_vecinos_concurrentes():
         ids = await asyncio.gather(*(vecino(n) for n in range(1, 6)))
         assert len(envios) == 1 and ids == envios * 5
         await memory.actualizar_estado_solicitud(ids[0], "resuelto")
-        assert await vecino(6) != ids[0]
-        assert len(envios) == 2
+        assert await vecino(6) == ids[0]
+        assert len(envios) == 1
 
     asyncio.run(simular())
 

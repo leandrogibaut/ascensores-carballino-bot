@@ -305,7 +305,7 @@ def test_si_notificar_grupo_falla_no_dice_que_quedo_registrado(monkeypatch, fluj
     assert "4301-3967" in clientes[0][1]
 
 
-def test_ampliacion_misma_direccion_anexa_y_notifica_actualizacion(monkeypatch, flujo_aislado):
+def test_ampliacion_misma_direccion_anexa_sin_notificar(monkeypatch, flujo_aislado):
     solicitud_previa = Solicitud(
         id=77,
         telefono_cliente="5491100008888",
@@ -351,16 +351,11 @@ def test_ampliacion_misma_direccion_anexa_y_notifica_actualizacion(monkeypatch, 
 
     assert solicitudes == []  # no crea una solicitud nueva
     assert ampliaciones == [(77, "Ugarteche 3050. Ascensores de familia 1, 3, 4 y 6. Guardia 24hs.")]
-    assert len(grupos) == 1
-    assert grupos[0][2] == 77  # notifica sobre la solicitud existente, no una nueva
-    assert "Ascensores de familia 1, 3, 4 y 6" in grupos[0][1]
-    # El texto pasado a notificar_grupo_solicitud() NO debe incluir "#77" —
-    # ese prefijo lo antepone tools.py una sola vez con el solicitud_id.
-    assert "#77" not in grupos[0][1]
-    assert clientes[0][1] == "Perfecto, el reclamo quedó registrado."
+    assert grupos == []
+    assert "Guardamos tu mensaje" in clientes[0][1]
 
 
-def test_ampliacion_con_fallo_de_grupo_no_confirma_al_cliente(monkeypatch, flujo_aislado):
+def test_ampliacion_no_intenta_envio(monkeypatch, flujo_aislado):
     solicitud_previa = Solicitud(
         id=77,
         telefono_cliente="5491100008890",
@@ -393,7 +388,7 @@ def test_ampliacion_con_fallo_de_grupo_no_confirma_al_cliente(monkeypatch, flujo
         return solicitud_previa
 
     async def grupo_falla(_telefono, _resumen, _proveedor, _solicitud_id):
-        return None
+        raise AssertionError("Una ampliación no debe salir al grupo")
 
     monkeypatch.setattr(main, "generar_respuesta", responder)
     monkeypatch.setattr(main, "obtener_historial", historial)
@@ -412,10 +407,7 @@ def test_ampliacion_con_fallo_de_grupo_no_confirma_al_cliente(monkeypatch, flujo
     assert solicitudes == []
     # La ampliación queda anexada de todas formas (no se pierde información).
     assert ampliaciones == [(77, "Ugarteche 3050. Ascensores de familia 1, 3, 4 y 6. Guardia 24hs.")]
-    # El cliente NO recibe confirmación positiva.
-    assert clientes[0][1] != "Perfecto, el reclamo quedó registrado."
-    assert "quedó registrado" not in clientes[0][1]
-    assert clientes[0][1] == main.MENSAJE_RECLAMO_SIN_GRUPO
+    assert "Guardamos tu mensaje" in clientes[0][1]
 
 
 def test_ampliacion_sin_direccion_propia_se_anexa_a_la_existente(monkeypatch, flujo_aislado):
@@ -461,8 +453,7 @@ def test_ampliacion_sin_direccion_propia_se_anexa_a_la_existente(monkeypatch, fl
 
     assert solicitudes == []
     assert ampliaciones == [(88, "Cabina 4 con agua, no pude chequear las bombas. Guardia 24hs.")]
-    assert len(grupos) == 1
-    assert grupos[0][2] == 88
+    assert grupos == []
 
 
 def test_direccion_distinta_dentro_de_10_min_crea_reclamo_nuevo_no_ampliacion(monkeypatch, flujo_aislado):
@@ -736,6 +727,29 @@ def test_seguimiento_no_altera_ampliacion_de_10_min(monkeypatch, flujo_aislado):
 
     assert solicitudes == []
     assert ampliaciones == [(77, "Ugarteche 3050. Ascensores de familia 1, 3, 4 y 6. Guardia 24hs.")]
-    assert len(grupos) == 1
-    assert grupos[0][2] == 77
-    assert clientes[0][1] == "Perfecto, el reclamo quedó registrado."
+    assert grupos == []
+    assert "Guardamos tu mensaje" in clientes[0][1]
+
+
+def test_entre_pisos_no_reenvia_aunque_el_modelo_insista(monkeypatch, flujo_aislado):
+    from unittest.mock import AsyncMock
+    grupos, clientes, creadas = flujo_aislado
+    anterior = Solicitud(id=179, direccion="Cucha Cucha 1077", tipo="Ascensor trabado entre pisos",
+                         mensaje_grupo_id="grupo179", estado="pendiente", timestamp=datetime.utcnow())
+    monkeypatch.setattr(main, "obtener_solicitud_pendiente_reciente_por_telefono", AsyncMock(return_value=anterior))
+    monkeypatch.setattr(main, "obtener_solicitud_activa_por_telefono", AsyncMock(return_value=anterior))
+    monkeypatch.setattr(main, "obtener_historial", AsyncMock(return_value=[
+        {"role": "user", "content": "Cucha Cucha 1077. Ascensor trabado entre pisos. No hay nadie adentro."}
+    ]))
+    monkeypatch.setattr(main, "generar_respuesta", AsyncMock(return_value=(
+        "Ok [SOLICITUD_COMPLETA: Cucha Cucha 1077. URGENTE ascensor entre pisos. Abre Juan.]"
+    )))
+    anotar = AsyncMock()
+    monkeypatch.setattr(main, "agregar_ampliacion_solicitud", anotar)
+    for mensaje in ["Saben cuando vendrán?", "La puerta interna se abrió entre pisos",
+                    "Pero en que término vieben", "Hay una persona atrapada"]:
+        asyncio.run(main.procesar_mensaje_cliente("5491100009012", mensaje))
+    assert grupos == [] and creadas == []
+    assert len(clientes) == 4 and anotar.await_count == 2
+    assert "hora de llegada" in clientes[0][1] and "hora de llegada" in clientes[2][1]
+    assert "4301-3967" in clientes[-1][1] and main.RECLAMO_URGENTE_AVISADO not in clientes[-1][1]

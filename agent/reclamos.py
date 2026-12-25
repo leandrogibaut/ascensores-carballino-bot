@@ -95,7 +95,9 @@ _CONSULTA_ESTADO_RE = re.compile(
     r"me\s+confirm[aá]s?\s+si\s+(?:vienen|van)|"
     r"vieron\s+(?:(?:el|los)\s+)?(?:mensaje|msj|reclamo)s?|"
     r"pudieron\s+ver|"
-    r"pasaron\s+el\s+reclamo)\b",
+    r"cu[aá]ndo\s+(?:vendr[aá]n|pasan|pasar[aá]n|llegan|llegar[aá]n)|"
+    r"(?:en\s+)?qu[eé]\s+(?:t[eé]rmino|horario|momento)|a\s+qu[eé]\s+hora|"
+    r"cu[aá]nto\s+(?:falta|tardan|demoran)|los\s+espero|pasaron\s+el\s+reclamo)\b",
     re.IGNORECASE,
 )
 
@@ -206,7 +208,12 @@ def es_seguimiento_reclamo(texto: str) -> bool:
     considera un simple seguimiento — es_reclamo_tecnico_claro debe manejarlo.
     """
     texto = texto or ""
-    return bool(_CONSULTA_ESTADO_RE.search(texto)) and not _FALLA_RE.search(texto)
+    return (
+        bool(_CONSULTA_ESTADO_RE.search(texto))
+        and not _FALLA_RE.search(texto)
+        and not es_emergencia_critica(texto)
+        and not re.search(r"\b(?:abre|recibe|disponible|ahora se puede|otro|otra|también|tambien|nuevo|nueva|sin agua|no arranca)\b", texto, re.I)
+    )
 
 
 def direccion_especial(texto: str) -> str:
